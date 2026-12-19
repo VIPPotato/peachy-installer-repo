@@ -211,6 +211,100 @@ class ProducerTests(unittest.TestCase):
     def publish(self):
         return producer.publish(self.root, self.snapshot, self.policy, self.sha, _local_remote=self.remote)
 
+    def test_renewal_window_includes_boundary_and_expired_feed(self):
+        index = self.index()
+        expiry = self.now + timedelta(days=7)
+        self.assertIsNone(producer.renewal_metadata(index, self.now - timedelta(seconds=1)))
+        for now in (self.now, expiry + timedelta(seconds=1)):
+            with self.subTest(now=now):
+                self.assertEqual(producer.renewal_metadata(index, now), {
+                    "revision": 5, "generatedAt": self.utc(now),
+                    "expiresAt": self.utc(now + timedelta(days=30)),
+                })
+
+    def stage_renewal(self, output):
+        return producer.prepare_renewal(self.root, output, self.policy, self.sha, _local_remote=self.remote)
+
+    def test_real_git_renewal_skips_fresh_feed_and_updates_only_metadata_when_due(self):
+        self.setup_git()
+        prior_tip = self.publish()["commit"]
+        prior_base = self.sha
+        prior_documents = producer.read_snapshot(self.snapshot)
+        output = self.work / "renewal"
+        with patch.object(producer, "RENEWAL_WINDOW", timedelta(days=6)):
+            self.assertEqual(self.stage_renewal(output)["status"], "not-due")
+        self.assertFalse(output.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), prior_base)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.git("rev-parse", "refs/heads/catalogue", cwd=self.remote), prior_tip)
+
+        plan = self.stage_renewal(output)
+        self.assertEqual(plan["status"], "ready")
+        self.assertEqual(plan["feedParent"], prior_tip)
+        self.assertEqual(plan["revision"], 5)
+        self.assertEqual(self.git("diff-tree", "--no-commit-id", "--name-status", "-r", plan["sourceSha"]),
+                         "M\tcatalogue.json")
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.remote), prior_base)
+        (output / producer.SIGNATURE).write_bytes(prior_documents[producer.SIGNATURE])
+        new_documents = producer.read_snapshot(output)
+        changed = {name for name in set(prior_documents) | set(new_documents)
+                   if prior_documents.get(name) != new_documents.get(name)}
+        self.assertEqual(changed, {"catalog.json", MARKER})
+        result = producer.publish(self.root, output, self.policy, plan["sourceSha"],
+                                  renew_from=(prior_base, prior_tip), _local_remote=self.remote)
+        self.assertEqual(result["status"], "published")
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.remote), plan["sourceSha"])
+        self.assertEqual(self.git("rev-parse", "refs/heads/catalogue", cwd=self.remote), result["commit"])
+        self.assertEqual(self.git("rev-parse", "refs/heads/catalogue^", cwd=self.remote), prior_tip)
+        self.sha = plan["sourceSha"]
+        self.assertEqual(self.stage_renewal(self.work / "too-soon")["status"], "not-due")
+        self.assertFalse((self.work / "too-soon").exists())
+
+    def test_real_git_renewal_refuses_unpublished_source_content(self):
+        self.setup_git()
+        prior_tip = self.publish()["commit"]
+        path = next((self.root / "mods").glob("*/mod.json"))
+        entry = json.loads(path.read_bytes())
+        entry["description"] = "Draft change that has not been published"
+        self.write(path, entry)
+        self.git("add", str(path))
+        self.git("commit", "-m", "Unpublished fixture content")
+        self.sha = self.git("rev-parse", "HEAD")
+        self.git("push", str(self.remote), "HEAD:refs/heads/main")
+        output = self.work / "renewal"
+        with self.assertRaisesRegex(CatalogError, "published source"):
+            self.stage_renewal(output)
+        self.assertFalse(output.exists())
+        self.assertEqual(self.git("rev-parse", "HEAD"), self.sha)
+        self.assertEqual(self.git("rev-parse", "refs/heads/catalogue", cwd=self.remote), prior_tip)
+
+    def test_real_git_renewal_does_not_publish_when_atomic_main_update_is_rejected(self):
+        self.setup_git()
+        prior_tip = self.publish()["commit"]
+        prior_base = self.sha
+        output = self.work / "renewal"
+        plan = self.stage_renewal(output)
+        (output / producer.SIGNATURE).write_bytes((self.snapshot / producer.SIGNATURE).read_bytes())
+        prior_tree = self.git("rev-parse", prior_base + "^{tree}", cwd=self.remote)
+        competing = self.git("commit-tree", prior_tree, "-p", prior_base,
+                             data=b"Concurrent fixture author\n", cwd=self.remote)
+        original = producer.Git.run
+        raced = []
+
+        def race(git, *args, **kwargs):
+            if args[:1] == ("push",):
+                raced.append(True)
+                self.git("update-ref", "refs/heads/main", competing, cwd=self.remote)
+            return original(git, *args, **kwargs)
+
+        with patch.object(producer.Git, "run", race):
+            with self.assertRaisesRegex(CatalogError, "Git operation failed"):
+                producer.publish(self.root, output, self.policy, plan["sourceSha"],
+                                 renew_from=(prior_base, prior_tip), _local_remote=self.remote)
+        self.assertEqual(len(raced), 1)
+        self.assertEqual(self.git("rev-parse", "refs/heads/main", cwd=self.remote), competing)
+        self.assertEqual(self.git("rev-parse", "refs/heads/catalogue", cwd=self.remote), prior_tip)
+
     def test_real_git_first_publish_noop_history_and_exact_readback(self):
         self.setup_git()
         first = self.publish()

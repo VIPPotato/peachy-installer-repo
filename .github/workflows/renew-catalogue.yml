@@ -1,0 +1,86 @@
+name: Renew signed catalogue
+
+on:
+  schedule:
+    - cron: '23 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  PYTHONDONTWRITEBYTECODE: '1'
+
+jobs:
+  renew:
+    name: Check and renew signed catalogue
+    if: github.repository == 'VIPPotato/peachy-installer-repo' && github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency:
+      group: peachy-catalogue-VIPPotato-peachy-installer-repo
+      cancel-in-progress: false
+    steps:
+      - name: Check out exact main revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.11'
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install validation dependency
+        run: python -m pip install --disable-pip-version-check -r requirements-dev.txt
+
+      - name: Verify published feed and prepare renewal if due
+        id: prepare
+        env:
+          SOURCE_SHA: ${{ github.sha }}
+          SNAPSHOT: ${{ runner.temp }}/peachy-renewal/snapshot
+        run: |
+          $result = python tools/publish_catalogue.py prepare-renewal `
+            --source-sha "$env:SOURCE_SHA" --output "$env:SNAPSHOT" --policy ./catalogue-signing-policy.json
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $result | Write-Output
+          $plan = $result | ConvertFrom-Json
+          if ($plan.status -ceq 'not-due') {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Value 'due=false' -Encoding utf8
+          } elseif ($plan.status -ceq 'ready' -and $plan.sourceSha -cmatch '^[0-9a-f]{40}$' -and
+                    $plan.feedParent -cmatch '^[0-9a-f]{40}$') {
+            Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding utf8 -Value @(
+              'due=true', "source_sha=$($plan.sourceSha)", "feed_parent=$($plan.feedParent)"
+            )
+          } else {
+            throw 'Unexpected catalogue renewal result'
+          }
+
+      - name: Sign exact renewal candidate
+        if: steps.prepare.outputs.due == 'true'
+        shell: powershell
+        env:
+          PEACHY_CATALOGUE_SIGNING_KEY: ${{ secrets.PEACHY_CATALOGUE_SIGNING_KEY }}
+        run: >-
+          ./tools/sign_catalogue.ps1 -Action Sign
+          -Root "${{ runner.temp }}/peachy-renewal/snapshot"
+          -Policy ./catalogue-signing-policy.json
+
+      - name: Publish catalogue and source revision together
+        if: steps.prepare.outputs.due == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ steps.prepare.outputs.source_sha }}
+          SOURCE_PARENT: ${{ github.sha }}
+          FEED_PARENT: ${{ steps.prepare.outputs.feed_parent }}
+          SNAPSHOT: ${{ runner.temp }}/peachy-renewal/snapshot
+        run: >-
+          python tools/publish_catalogue.py publish
+          --source-sha "$env:SOURCE_SHA" --renew-from "$env:SOURCE_PARENT" "$env:FEED_PARENT"
+          --snapshot "$env:SNAPSHOT" --policy ./catalogue-signing-policy.json

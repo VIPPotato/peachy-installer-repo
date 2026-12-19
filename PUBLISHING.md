@@ -16,11 +16,25 @@ A maintainer can also run the existing workflow against `main`:
 gh workflow run build-catalogue.yml --repo VIPPotato/peachy-installer-repo --ref main
 ```
 
-An unchanged snapshot retains the existing feed commit even if a new randomized ECDSA signature was produced. Re-running the workflow does not extend the signed expiry. There is no scheduled renewal; maintainers must publish a new revision before expiry to keep the feed current.
+An unchanged snapshot retains the existing feed commit even if a new randomized ECDSA signature was produced. Re-running the build workflow does not extend the signed expiry.
+
+## Automatic renewal
+
+The [Renew signed catalogue workflow](.github/workflows/renew-catalogue.yml) checks the feed daily at 04:23 UTC. It verifies the published signature and checks that the current source generates the same catalogue. If more than seven days remain, it stops without signing or pushing. When renewal is due, it advances the revision by one and signs a new 30-day snapshot. Entries, recipes, release manifests and schemas stay byte-for-byte unchanged.
+
+Renewal updates `catalogue.json` on `main` and appends the signed snapshot to `catalogue` in one Git push. Both branches advance together or neither does. Start manual publication work from the latest `main` and check the renewal workflow log if a run fails.
+
+To run the same check without waiting for the schedule:
+
+```text
+gh workflow run renew-catalogue.yml --repo VIPPotato/peachy-installer-repo --ref main
+```
+
+This command does not force an early renewal. If a scheduled run is missed, a later check can renew an expired feed after verifying its original signature. The new snapshot must fit inside the current signing key's validity window; automatic renewal does not rotate keys.
 
 ## Key custody
 
-The repository secret `PEACHY_CATALOGUE_SIGNING_KEY` holds a base64 Windows CNG P-256 private blob. Only this workflow's signing step receives it, on trusted default-branch input; its pull-request path does not receive the secret or run the publisher. The signer removes it from the process environment before starting Python helpers and never writes it to a local file or command argument.
+The repository secret `PEACHY_CATALOGUE_SIGNING_KEY` holds a base64 Windows CNG P-256 private blob. Only the build and renewal workflows' signing steps receive it, on trusted default-branch input. Pull requests do not receive the secret or run the publisher. The signer removes it from the process environment before starting Python helpers and never writes it to a local file or command argument.
 
 The matching `catalogue-signing-policy.json` is public. It contains the public point, key identity, validity limits and initial revision/generation floors. Peachy's copy is compiled into the client; publishing a policy file cannot import new trust into an existing client.
 
@@ -30,7 +44,7 @@ A trusted workflow can use its signing key, so maintain access to `main`, workfl
 
 ## Publication safeguards
 
-The publisher requires a clean checkout at the exact source commit and checks that remote `main` still matches it. It signs only the validated generated membership, including entry, recipe and release hashes. Unexpected members, edited schemas, unsafe paths, absent signatures, expired candidates, revision rollback and same-revision changes are refused.
+The publisher requires a clean checkout at the exact source commit. For manual publication, remote `main` must match that commit. For renewal, remote `main` must match the parent of the proposed metadata-only commit. It signs only the validated generated membership, including entry, recipe and release hashes. Unexpected members, edited schemas, unsafe paths, absent signatures, expired candidates, revision rollback and same-revision changes are refused.
 
 Publication appends to the existing feed history using a normal fast-forward push. It does not force-push, create a release or tag, publish application source, install a mod, or alter repository protections. A concurrent branch/source change is an error rather than permission to overwrite it.
 

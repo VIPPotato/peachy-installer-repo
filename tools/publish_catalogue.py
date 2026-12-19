@@ -33,6 +33,8 @@ DOMAIN = b"PeachyInstaller.Catalogue.v1\0" + ALGORITHM.encode("ascii") + b"\0"
 TOOLS = Path(__file__).absolute().parent
 MAX_MEMBERS = 1024
 MAX_BUNDLE_BYTES = 16 * 1024 * 1024
+RENEWAL_WINDOW = timedelta(days=7)
+RENEWAL_LIFETIME = timedelta(days=30)
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 UTC = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z\Z")
 
@@ -478,9 +480,115 @@ def tree_documents(git, commit):
 
 
 def expected_source_documents(root):
-    documents = compile_sources(root)
+    return with_membership_marker(compile_sources(root))
+
+
+def with_membership_marker(documents):
     return {**documents, MARKER: encode({"generator": "peachy-catalogue-builder",
                                         "files": {name: sha(raw) for name, raw in sorted(documents.items())}})}
+
+
+def unsigned_documents(documents):
+    return {name: raw for name, raw in documents.items() if name != SIGNATURE}
+
+
+@contextmanager
+def publication_git(local_remote):
+    scratch = scratch_directory()
+    remote = REMOTE
+    if local_remote is not None:
+        remote = directory(local_remote)
+        if not remote.is_relative_to(scratch):
+            raise CatalogError("Local test remote must be below owned scratch")
+    with tempfile.TemporaryDirectory(prefix="peachy-feed-publish-", dir=scratch) as temporary:
+        work = Path(temporary)
+        repository = work / "git"
+        repository.mkdir()
+        git = Git(repository, remote, local=local_remote is not None)
+        git.run("init", "--quiet")
+        yield git, work
+
+
+def previous_feed(git, work, policy, tip):
+    git.run("fetch", "--no-tags", "origin", FEED_REF + ":refs/peachy/previous")
+    if git.text("rev-parse", "refs/peachy/previous") != tip:
+        raise CatalogError("Remote catalogue branch drifted during fetch")
+    documents = tree_documents(git, tip)
+    if SIGNATURE not in documents:
+        raise CatalogError("Previous feed detached signature is missing")
+    previous_root = work / "previous"
+    write_documents(previous_root, documents)
+    inspect_snapshot(previous_root, policy, historical=True)
+    verify_signature(previous_root, policy, documents, historical=True)
+    return documents, previous_root
+
+
+def renewal_metadata(index, now):
+    expires = utc(index["expiresAt"], "expiresAt")
+    now = now.replace(microsecond=0)
+    if expires - now > RENEWAL_WINDOW:
+        return None
+    if now <= utc(index["generatedAt"], "generatedAt"):
+        raise CatalogError("Renewal must advance the generation time")
+    revision = integer(index["revision"], "revision")
+    return {"revision": integer(revision + 1, "renewed revision"),
+            "generatedAt": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "expiresAt": (now + RENEWAL_LIFETIME).strftime("%Y-%m-%dT%H:%M:%SZ")}
+
+
+def prepare_renewal(root, output, policy, source_sha, *, _local_remote=None):
+    if os.environ.get("PEACHY_CATALOGUE_SIGNING_KEY"):
+        raise CatalogError("Signing secret must not be available while preparing renewal")
+    root = directory(root)
+    source_identity(root, source_sha)
+    with publication_git(_local_remote) as (git, work):
+        refs = remote_refs(git)
+        if refs.get(SOURCE_REF) != source_sha:
+            raise CatalogError("Remote source main drifted from the bound checkout")
+        tip = refs.get(FEED_REF)
+        if tip is None:
+            raise CatalogError("Renewal requires an existing signed feed")
+        previous, _ = previous_feed(git, work, policy, tip)
+        if expected_source_documents(root) != unsigned_documents(previous):
+            raise CatalogError("Renewal requires the same published source; publish reviewed changes separately")
+        index = parse(previous["catalog.json"], "previous catalog.json")
+        metadata = renewal_metadata(index, datetime.now(timezone.utc))
+        policy_for(policy, index if metadata is None else {**index, **metadata})
+        check_remote_refs(git, source_sha, tip)
+        source_identity(root, source_sha)
+    if metadata is None:
+        return {"status": "not-due", "feedParent": tip, "revision": index["revision"], "expiresAt": index["expiresAt"]}
+
+    # This commit stays in the disposable checkout until its feed has been signed.
+    checkout = Git(root, REMOTE)
+    (root / "catalogue.json").write_bytes(encode({"repository": REPOSITORY, **metadata}))
+    message = f"chore(catalogue): renew signed feed at revision {metadata['revision']}"
+    checkout.run("commit", "-m", message, "--only", "--", "catalogue.json")
+    candidate_sha = checkout.text("rev-parse", "HEAD")
+    candidate = prepare(root, output, candidate_sha)
+    check_renewal(root, candidate_sha, source_sha, previous, read_snapshot(output))
+    return {**candidate, **metadata, "status": "ready", "feedParent": tip}
+
+
+def check_renewal(root, source_sha, parent, previous, unsigned):
+    checkout = Git(root, REMOTE)
+    if (checkout.text("show", "-s", "--format=%P", source_sha) != parent
+            or checkout.run("diff-tree", "--no-commit-id", "--name-status", "-r", "-z", parent, source_sha)
+            != b"M\0catalogue.json\0"):
+        raise CatalogError("Renewal must append only a catalogue.json change to the checked source")
+    index = parse(previous["catalog.json"], "previous catalog.json")
+    old_meta = {name: index[name] for name in ("revision", "generatedAt", "expiresAt")}
+    config = parse(checkout.run("show", parent + ":catalogue.json"), "previous source catalogue.json")
+    if config != {"repository": REPOSITORY, **old_meta}:
+        raise CatalogError("Renewal source dates or revision do not match the previous feed")
+    candidate_index = parse(unsigned["catalog.json"], "catalog.json")
+    meta = renewal_metadata(index, utc(candidate_index["generatedAt"], "generatedAt"))
+    if meta is None:
+        raise CatalogError("Published catalogue is not due for renewal")
+    expected = {name: raw for name, raw in previous.items() if name not in (SIGNATURE, MARKER)}
+    expected["catalog.json"] = encode({**index, **meta})
+    if with_membership_marker(expected) != unsigned:
+        raise CatalogError("Renewal changed published data other than the revision and dates")
 
 
 def readback(git, commit, expected, source_sha):
@@ -491,7 +599,7 @@ def readback(git, commit, expected, source_sha):
     check_remote_refs(git, source_sha, commit)
 
 
-def publish(root, snapshot, policy, source_sha, *, _local_remote=None):
+def publish(root, snapshot, policy, source_sha, *, renew_from=None, _local_remote=None):
     if os.environ.get("PEACHY_CATALOGUE_SIGNING_KEY"):
         raise CatalogError("Signing secret must not be available to the publishing step")
     root, snapshot = directory(root), directory(snapshot)
@@ -500,54 +608,46 @@ def publish(root, snapshot, policy, source_sha, *, _local_remote=None):
     candidate = read_snapshot(snapshot)
     if SIGNATURE not in candidate:
         raise CatalogError("Candidate detached signature is required")
-    unsigned = {name: raw for name, raw in candidate.items() if name != SIGNATURE}
+    unsigned = unsigned_documents(candidate)
     if expected_source_documents(root) != unsigned:
         raise CatalogError("Candidate is not the exact generated source snapshot")
     inspect_snapshot(snapshot, policy)  # Candidate verification is ALWAYS current, never historical.
     verify_signature(snapshot, policy, candidate)
-    scratch = scratch_directory()
-    remote, local = REMOTE, False
-    if _local_remote is not None:
-        remote = directory(_local_remote)
-        if not remote.is_relative_to(scratch):
-            raise CatalogError("Local test remote must be below owned scratch")
-        local = True
-    with tempfile.TemporaryDirectory(prefix="peachy-feed-publish-", dir=scratch) as temporary:
-        work = Path(temporary)
-        repository = work / "git"
-        repository.mkdir()
-        git = Git(repository, remote, local=local)
-        git.run("init", "--quiet")
+    source_before = source_sha
+    if renew_from is not None:
+        source_before, feed_before = renew_from
+        if not all(re.fullmatch(r"[0-9a-f]{40}", ref) for ref in (source_before, feed_before)):
+            raise CatalogError("Renewal requires exact source and feed parent commits")
+    with publication_git(_local_remote) as (git, work):
         refs = remote_refs(git)
         previous_tip = refs.get(FEED_REF)
-        check_remote_refs(git, source_sha, previous_tip)
+        if renew_from is not None and previous_tip != feed_before:
+            raise CatalogError("Remote catalogue branch drifted from the checked renewal")
+        check_remote_refs(git, source_before, previous_tip)
         previous = None
         if previous_tip:
-            git.run("fetch", "--no-tags", "origin", FEED_REF + ":refs/peachy/previous")
-            if git.text("rev-parse", "refs/peachy/previous") != previous_tip:
-                raise CatalogError("Remote catalogue branch drifted during fetch")
-            previous = tree_documents(git, previous_tip)
-            if SIGNATURE not in previous:
-                raise CatalogError("Previous feed detached signature is missing")
-            prior_root = work / "previous"
-            write_documents(prior_root, previous)
-            inspect_snapshot(prior_root, policy, historical=True)
-            verify_signature(prior_root, policy, previous, historical=True)
+            previous, prior_root = previous_feed(git, work, policy, previous_tip)
             old_index = parse(previous["catalog.json"], "previous catalog.json")
             index = parse(candidate["catalog.json"], "catalog.json")
             if index["revision"] < old_index["revision"]:
                 raise CatalogError("Catalogue revision rollback refused")
-            if index["revision"] == old_index["revision"] and unsigned != {
-                    name: raw for name, raw in previous.items() if name != SIGNATURE}:
+            if index["revision"] == old_index["revision"] and unsigned != unsigned_documents(previous):
                 raise CatalogError("Catalogue same-revision equivocation refused")
             if utc(index["generatedAt"], "generatedAt") < utc(old_index["generatedAt"], "generatedAt"):
                 raise CatalogError("Catalogue generation rollback refused")
+        if renew_from is not None:
+            if previous is None:
+                raise CatalogError("Renewal requires an existing signed feed")
+            check_renewal(root, source_sha, source_before, previous, unsigned)
+            # Import only the checked commit from the local checkout. The public push remains HTTPS-only.
+            git.run("-c", "protocol.file.allow=always", "fetch", "--no-tags", "--no-recurse-submodules",
+                    str(root), source_sha + ":refs/peachy/renewal")
         source_identity(root, source_sha)
         if expected_source_documents(root) != unsigned or read_snapshot(snapshot) != candidate:
             raise CatalogError("Source/candidate changed before publication")
         inspect_snapshot(snapshot, policy)
-        check_remote_refs(git, source_sha, previous_tip)
-        if previous is not None and unsigned == {name: raw for name, raw in previous.items() if name != SIGNATURE}:
+        if previous is not None and unsigned == unsigned_documents(previous):
+            check_remote_refs(git, source_before, previous_tip)
             # A no-op retains the already published randomized signature, but it
             # must still be valid NOW under the independent current policy.
             inspect_snapshot(prior_root, policy)
@@ -568,8 +668,13 @@ def publish(root, snapshot, policy, source_sha, *, _local_remote=None):
         revision = parse(candidate["catalog.json"], "catalog.json")["revision"]
         commit = git.text(*args, data=f"Catalogue revision {revision} from {source_sha}\n".encode("ascii"))
         git.run("update-ref", "--no-deref", "HEAD", commit)
+        check_remote_refs(git, source_before, previous_tip)
         # A concurrent append is also refused by normal Git fast-forward rules.
-        git.run("push", "--porcelain", "origin", "HEAD:" + FEED_REF)
+        if renew_from is None:
+            git.run("push", "--porcelain", "origin", "HEAD:" + FEED_REF)
+        else:
+            # Keep source revision and feed in sync even if one of the two ref updates is rejected.
+            git.run("push", "--atomic", "--porcelain", "origin", "HEAD:" + FEED_REF, source_sha + ":" + SOURCE_REF)
         readback(git, commit, candidate, source_sha)
         inspect_snapshot(snapshot, policy)
         if read_snapshot(snapshot) != candidate:
@@ -581,18 +686,21 @@ def publish(root, snapshot, policy, source_sha, *, _local_remote=None):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
-    for name in ("inspect", "store-signature", "prepare", "publish"):
+    for name in ("inspect", "store-signature", "prepare", "prepare-renewal", "publish"):
         command = sub.add_parser(name)
         if name in ("inspect", "store-signature", "publish"):
             command.add_argument("--snapshot", type=Path, required=True)
+        if name in ("inspect", "store-signature", "prepare-renewal", "publish"):
             command.add_argument("--policy", type=Path, required=True)
-        if name in ("prepare", "publish"):
+        if name in ("prepare", "prepare-renewal", "publish"):
             command.add_argument("--root", type=Path, default=TOOLS.parent)
             command.add_argument("--source-sha", required=True)
         if name == "inspect":
             command.add_argument("--historical", action="store_true", help="Previous remote feed verification only")
-        if name == "prepare":
+        if name in ("prepare", "prepare-renewal"):
             command.add_argument("--output", type=Path, required=True)
+        if name == "publish":
+            command.add_argument("--renew-from", nargs=2, metavar=("SOURCE_PARENT", "FEED_PARENT"))
         if name == "store-signature":
             command.add_argument("--expected-bundle", required=True)
             command.add_argument("--expected-policy", required=True)
@@ -613,8 +721,10 @@ def main():
                                      args.expected_bundle, args.expected_policy)
         elif args.command == "prepare":
             result = prepare(args.root, args.output, args.source_sha)
+        elif args.command == "prepare-renewal":
+            result = prepare_renewal(args.root, args.output, args.policy, args.source_sha)
         else:
-            result = publish(args.root, args.snapshot, args.policy, args.source_sha)
+            result = publish(args.root, args.snapshot, args.policy, args.source_sha, renew_from=args.renew_from)
         print(json.dumps(result, sort_keys=True))
     except (CatalogError, OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"Catalogue producer refused: {error}", file=sys.stderr)
