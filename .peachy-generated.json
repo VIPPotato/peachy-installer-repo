@@ -1,7 +1,7 @@
 {
   "generator": "peachy-catalogue-builder",
   "files": {
-    "catalog.json": "fc04aa6063edff8253abb8b372bca256f08d74fcb8955a12c91455ef301ee992",
+    "catalog.json": "93275ae198288e5b02d722eb6c5791d42c59e1a516a78575177a40836e389d7f",
     "entries/cookie-clicker-access.json": "4ab8e8c5d5ffd2df9e8e62566ab18967f33988e3fc287f46441c05acdc5d6c59",
     "entries/frozen-cookies.json": "745e7eabfe71a777ee9cc2bef2ed297ebc38a396dc90b892f7ef0d5cf78fceea",
     "entries/grandpas-greenhouse.json": "7a9c947c6fa2f41238bc976afa44bd2329aa9dd8d82031301131d76fc86d5b3e",

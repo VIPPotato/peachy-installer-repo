@@ -1,9 +1,9 @@
 {
   "schemaVersion": 1,
   "id": "peachy-installer",
-  "revision": 4,
-  "generatedAt": "2026-11-07T11:58:32Z",
-  "expiresAt": "2026-12-07T11:58:32Z",
+  "revision": 5,
+  "generatedAt": "2026-12-19T20:07:02Z",
+  "expiresAt": "2027-01-18T20:07:02Z",
   "origin": {
     "provider": "github",
     "repository": "VIPPotato/peachy-installer-repo",
